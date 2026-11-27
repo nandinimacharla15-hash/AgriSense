@@ -118,6 +118,13 @@ public class AgriSense {
             for (String sql : tables) {
                 st.execute(sql);
             }
+            for (String column : List.of("latitude", "longitude")) {
+                boolean exists = false;
+                try (ResultSet rs = st.executeQuery("PRAGMA table_info(farms)")) {
+                    while (rs.next()) if (column.equals(rs.getString("name"))) exists = true;
+                }
+                if (!exists) st.execute("ALTER TABLE farms ADD COLUMN " + column + " REAL");
+            }
             System.out.println("Database created successfully!");
         } catch (SQLException e) {
             System.err.println("Could not create the database. Check that the SQLite JDBC JAR is on the classpath.");
@@ -133,7 +140,7 @@ public class AgriSense {
         MODULES.put("farmers",
             Arrays.asList("name", "phone", "village", "land_area"));
         MODULES.put("farms",
-            Arrays.asList("farmer_id", "location", "soil_type", "area", "crop_name"));
+            Arrays.asList("farmer_id", "location", "soil_type", "area", "crop_name", "latitude", "longitude"));
         MODULES.put("crops",
             Arrays.asList("name", "variety", "sowing_date", "harvest_date", "status"));
         MODULES.put("tasks",
@@ -193,6 +200,10 @@ public class AgriSense {
             }
         }
 
+        if ("farms".equals(table)) {
+            coordinate(data.get("latitude"), 90);
+            coordinate(data.get("longitude"), 180);
+        }
         String columns = String.join(",", fields);
         String placeholders = String.join(",",
             Collections.nCopies(fields.size(), "?"));
@@ -202,7 +213,7 @@ public class AgriSense {
         List<String> numericFields = Arrays.asList(
             "farmer_id", "area", "land_area", "water_litres",
             "daily_wage", "quantity_tons", "selling_price",
-            "ph", "temperature", "water_level"
+            "ph", "temperature", "water_level", "latitude", "longitude"
         );
 
         try (Connection con = connect();
@@ -230,6 +241,14 @@ public class AgriSense {
 
             ps.executeUpdate();
         }
+    }
+
+    static double coordinate(String value, double limit) {
+        try {
+            double n = Double.parseDouble(value);
+            if (Double.isFinite(n) && Math.abs(n) <= limit) return n;
+        } catch (RuntimeException ignored) {}
+        throw new IllegalArgumentException("Invalid or missing GPS coordinate");
     }
 
     static void updateTask(int id, String action) throws SQLException {
@@ -434,6 +453,8 @@ public class AgriSense {
         <title>AgriSense - Digital Farming Assistant</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+        <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+        <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
         <style>
         *{box-sizing:border-box}
         body{margin:0;font-family:Arial;background:#f1f5f2;color:#26372b}
@@ -461,6 +482,9 @@ public class AgriSense {
         .weather{background:#e8f6eb;padding:20px;border-radius:10px}
         .status{color:#168d46;font-weight:bold}
         .section{scroll-margin-top:20px}
+        #farmMap{height:340px;border-radius:10px;margin:15px 0;z-index:0}
+        .sidebar details a{padding-left:24px}.sidebar summary{cursor:pointer;padding:13px;color:#16833e;font-weight:bold}
+        .weatherResult{white-space:pre-line;line-height:1.7}
         footer{text-align:center;color:#87958b;padding:20px}
         @media(max-width:900px){.sidebar{width:180px}.main{margin-left:180px}.cards{grid-template-columns:repeat(2,1fr)}}
         @media(max-width:600px){.sidebar{position:relative;width:100%;height:auto}.sidebar a{display:inline-block;padding:8px}.main{margin:0;padding:12px}.cards,.grid{grid-template-columns:1fr}header{font-size:12px}}
@@ -473,9 +497,12 @@ public class AgriSense {
         <a href="#farmers">♙ Farmers</a>
         <a href="#farms">⌂ Farms</a>
         <a href="#crops">🌾 Crop Management</a>
+        <details open><summary>🌿 Crop Evaluation</summary>
         <a href="#sensor_readings">🌱 Soil & Water</a>
         <a href="#weather">☀ Weather</a>
         <a href="#irrigation">💧 Irrigation</a>
+        <a href="#cropRecommendation">🌾 Crop Recommendation</a>
+        </details>
         <a href="#equipment">⚙ Equipment</a>
         <a href="#tasks">☷ Task Management</a>
         <a href="#labor">♟ Labor Management</a>
@@ -519,13 +546,41 @@ public class AgriSense {
 
     <section id="weather" class="panel section">
         <h2>☀ Weather Information</h2>
-        <p>Sample weather information. Connect a weather API for live forecasts.</p>
+        <p>Select the actual field on the map, use your device location while at the farm, or enter GPS coordinates.</p>
+        <form id="locationForm">
+          <select id="savedFarm"><option value="">Choose a saved farm</option></select>
+          <input id="farmLabel" placeholder="Village / landmark / field name">
+          <input id="latitude" type="number" step="any" min="-90" max="90" placeholder="Latitude" required>
+          <input id="longitude" type="number" step="any" min="-180" max="180" placeholder="Longitude" required>
+          <button type="button" onclick="detectGPS()">Detect My Location</button>
+          <button type="submit">Get Farm Weather</button>
+          <button type="button" onclick="copyToFarm()">Use in Farm Registration</button>
+        </form>
+        <div id="farmMap"></div>
+        <p id="locationStatus" role="status">Map starts near Mangalagiri for navigation only. No farm selected.</p>
         <div class="cards">
-            <div class="card">Temperature<h2>24°C</h2></div>
-            <div class="card">Humidity<h2>60%</h2></div>
-            <div class="card">Wind Speed<h2>12 km/h</h2></div>
-            <div class="card">Rain Chance<h2>10%</h2></div>
+            <div class="card">Temperature<h2 id="wt">—</h2></div>
+            <div class="card">Humidity<h2 id="wh">—</h2></div>
+            <div class="card">Wind Speed<h2 id="ww">—</h2></div>
+            <div class="card">Rain Chance<h2 id="wr">—</h2></div>
         </div>
+        <p id="weatherResult" class="muted" role="status">Select a farm to retrieve live weather.</p>
+        <p class="muted">Weather is a model-based estimate for the selected coordinates, not an on-farm sensor reading. Soil and irrigation records remain manually entered.</p>
+    </section>
+
+    <section id="cropRecommendation" class="panel section">
+        <h2>🌾 Crop Recommendation</h2>
+        <p>Crop suggestions appear automatically after fetching farm weather. Optional soil details refine the shortlist.</p>
+        <form onsubmit="recommendCrop();return false">
+            <select id="recSoil"><option value="">Soil type</option><option value="clay">Clay / black soil</option><option value="loam">Loam / alluvial</option><option value="sand">Sandy / sandy loam</option></select>
+            <input id="recPH" type="number" min="0" max="14" step="any" placeholder="Soil pH">
+            <input id="recTemp" type="number" step="any" placeholder="Live temperature (°C)" readonly>
+            <select id="recWater"><option value="">Water availability</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+            <select id="recSeason"><option value="">Season</option><option value="kharif">Kharif</option><option value="rabi">Rabi</option><option value="summer">Summer</option></select>
+            <button type="submit">Recommend Crops</button>
+        </form>
+        <div id="recResult" class="weather" role="status">Select a field and fetch weather to get crop suggestions.</div>
+        <p class="muted">Indicative rule-based screening only. Confirm with local agricultural experts, soil tests, drainage and seasonal forecasts before planting. Current weather is not a seasonal forecast.</p>
     </section>
 
     <section id="reports" class="panel section">
@@ -546,8 +601,8 @@ public class AgriSense {
       },
       farms: {
         title:"Farm Management",
-        fields:[["farmer_id","Farmer ID","number"],["location","Location","text"],["soil_type","Soil Type","text"],["area","Area (acres)","number"],["crop_name","Crop Name","text"]],
-        columns:["id","farmer_id","location","soil_type","area","crop_name"]
+        fields:[["farmer_id","Farmer ID","number"],["location","Location","text"],["soil_type","Soil Type","text"],["area","Area (acres)","number"],["crop_name","Crop Name","text"],["latitude","Latitude","number"],["longitude","Longitude","number"]],
+        columns:["id","farmer_id","location","soil_type","area","crop_name","latitude","longitude"]
       },
       crops: {
         title:"Crop Management",
@@ -597,7 +652,7 @@ public class AgriSense {
         section.className = "panel section";
 
         const fields = c.fields.map(f =>
-          `<input name="${f[0]}" type="${f[2]}" placeholder="${f[1]}" required>`
+          `<input name="${f[0]}" type="${f[2]}" ${["latitude","longitude"].includes(f[0]) ? 'step="any"' : ""} placeholder="${f[1]}" required>`
         ).join("");
 
         let headers = c.columns.map(x =>
@@ -660,6 +715,7 @@ public class AgriSense {
 
         form.reset();
         await loadRecords(module);
+        if (module === "farms") await refreshFarms();
         await loadDashboard();
         alert("Record added successfully!");
       } catch (error) {
@@ -777,8 +833,134 @@ public class AgriSense {
       }
     }
 
+    let farmMap, farmMarker, weatherRequest = 0, locationVersion = 0, cropWeather = null;
+    const el = id => document.getElementById(id);
+    function coords() {
+      const a = el("latitude").value, b = el("longitude").value;
+      const lat = Number(a), lon = Number(b);
+      if (!a || !b || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat)>90 || Math.abs(lon)>180)
+        throw new Error("Enter valid latitude and longitude.");
+      return {lat,lon};
+    }
+    function clearWeather() { cropWeather = null; el("recTemp").value=""; el("recResult").textContent="Fetch weather for the selected field first."; for (const id of ["wt","wh","ww","wr"]) el(id).textContent = "—"; }
+    function setLocation(lat, lon, message) {
+      locationVersion++;
+      weatherRequest++;
+      clearWeather();
+      el("weatherResult").textContent = "Location changed. Get Farm Weather to refresh.";
+      el("latitude").value = lat.toFixed(6);
+      el("longitude").value = lon.toFixed(6);
+      el("locationStatus").textContent = message;
+      if (farmMap) {
+        if (farmMarker) farmMarker.setLatLng([lat,lon]);
+        else farmMarker = L.marker([lat,lon]).addTo(farmMap);
+        farmMap.setView([lat,lon], Math.max(farmMap.getZoom(),15));
+      }
+    }
+    function detectGPS() {
+      if (!navigator.geolocation) { el("locationStatus").textContent = "GPS unavailable. Select on map or enter coordinates."; return; }
+      el("locationStatus").textContent = "Requesting device location...";
+      const version = ++locationVersion;
+      navigator.geolocation.getCurrentPosition(p => {
+        if (version !== locationVersion) return;
+        el("farmLabel").value = "";
+        setLocation(p.coords.latitude,p.coords.longitude,"Device location; reported accuracy ±" + Math.round(p.coords.accuracy) + " m. Confirm this is your farm.");
+      }, e => { if (version === locationVersion) el("locationStatus").textContent = "Location unavailable: " + e.message + ". Use map or coordinates."; }, {enableHighAccuracy:true,timeout:15000,maximumAge:0});
+    }
+    function copyToFarm() {
+      try {
+        const {lat,lon} = coords();
+        const form = el("form-farms");
+        form.elements.latitude.value = lat;
+        form.elements.longitude.value = lon;
+        form.elements.location.value = el("farmLabel").value.trim() || `${lat}, ${lon}`;
+        el("farms").scrollIntoView();
+      } catch(e) { alert(e.message); }
+    }
+    async function refreshFarms() {
+      try {
+        const farms = await api("/api/farms");
+        el("savedFarm").replaceChildren(new Option("Choose a saved farm", ""));
+        for (const f of farms) {
+          if (f.latitude == null || f.longitude == null) continue;
+          const option = new Option(`${f.location} — ${f.crop_name}`, String(f.id));
+          option.dataset.lat = f.latitude; option.dataset.lon = f.longitude;
+          option.dataset.label = f.location;
+          el("savedFarm").append(option);
+        }
+      } catch(e) { el("locationStatus").textContent = "Could not load saved farms: " + e.message; }
+    }
+    async function getWeather(event) {
+      event.preventDefault();
+      const request = ++weatherRequest;
+      try {
+        const {lat,lon} = coords();
+        setLocation(lat,lon,"Selected coordinates: " + lat + ", " + lon);
+        const active = weatherRequest;
+        el("weatherResult").textContent = "Fetching live weather...";
+        const params = new URLSearchParams({latitude:lat,longitude:lon,current:"temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code",daily:"precipitation_sum,precipitation_probability_max",timezone:"auto",forecast_days:2});
+        const response = await fetch("https://api.open-meteo.com/v1/forecast?" + params);
+        if (!response.ok) throw new Error("Weather service unavailable");
+        const data = await response.json();
+        if (active !== weatherRequest) return;
+        const c = data.current, d = data.daily;
+        el("wt").textContent = c.temperature_2m + "°C";
+        el("wh").textContent = c.relative_humidity_2m + "%";
+        el("ww").textContent = c.wind_speed_10m + " km/h";
+        el("wr").textContent = d.precipitation_probability_max[0] + "%";
+        el("weatherResult").textContent = "Open-Meteo • " + lat + ", " + lon + " • " + c.time;
+        cropWeather = {t:c.temperature_2m, humidity:c.relative_humidity_2m, rain:d.precipitation_sum[0], chance:d.precipitation_probability_max[0], date:c.time};
+        el("recTemp").value = cropWeather.t;
+        recommendCrop();
+      } catch(e) { if (weatherRequest === request || weatherRequest === request+1) el("weatherResult").textContent = "Weather unavailable: " + e.message; }
+    }
+    function recommendCrop(){
+        if (!cropWeather || !Number.isFinite(cropWeather.t)) {el("recResult").textContent="Fetch farm weather first.";return;}
+        const soil=el("recSoil").value, ph=el("recPH").value, t=cropWeather.t, water=el("recWater").value;
+        const month=Number(cropWeather.date.slice(5,7));
+        const season=el("recSeason").value || (month>=6&&month<=10?"kharif":month>=3&&month<=5?"summer":"rabi");
+        const rules=[
+            ["Paddy (rice)",["clay","loam"],5.5,7.5,20,35,["high"],["kharif","rabi"]],
+            ["Cotton",["clay","loam"],6,8,21,35,["medium"],["kharif"]],
+            ["Maize",["loam","sand"],5.5,7.5,18,32,["medium","high"],["kharif","rabi"]],
+            ["Groundnut",["sand","loam"],5.5,7,22,32,["low","medium"],["kharif","rabi","summer"]],
+            ["Sorghum",["clay","loam","sand"],5.5,8,20,35,["low","medium"],["kharif","rabi"]],
+            ["Chickpea",["loam","clay"],6,8,15,28,["low","medium"],["rabi"]],
+            ["Green gram",["loam","sand"],6,7.5,25,35,["low","medium"],["kharif","summer"]]
+        ];
+        const ranked=rules.map(r=>{
+          const checks=[["temperature",t>=r[4]&&t<=r[5]],["season",r[7].includes(season)]];
+          if(soil)checks.push(["soil",r[1].includes(soil)]);
+          if(ph!=="")checks.push(["pH",Number(ph)>=r[2]&&Number(ph)<=r[3]]);
+          if(water)checks.push(["water availability",r[6].includes(water)]);
+          return {name:r[0],checks,score:checks.filter(x=>x[1]).length/checks.length};
+        }).sort((a,b)=>b.score-a.score);
+        const result=el("recResult"); result.replaceChildren();
+        const intro=document.createElement("p");
+        intro.textContent=`Weather: ${t}°C, humidity ${cropWeather.humidity??"unknown"}%, today's forecast rain ${cropWeather.rain??"unknown"} mm. Season: ${season} (approximate unless selected).`;
+        result.append(intro);
+        const list=document.createElement("ol");
+        ranked.slice(0,3).forEach(r=>{const item=document.createElement("li");const failed=r.checks.filter(x=>!x[1]).map(x=>x[0]);item.textContent=r.name+" — "+Math.round(r.score*100)+"% rule match. "+(failed.length?"Check: "+failed.join(", "):"Matches available inputs.");list.append(item);});
+        result.append(list);
+        const note=document.createElement("p");note.textContent="Weather-based preliminary shortlist, not planting advice. Humidity and daily rain are context only; they cannot establish seasonal water availability. Enter soil and irrigation details to refine results. Low scores indicate poor matches.";result.append(note);
+
+    }
     makeModules();
     loadDashboard();
+    refreshFarms();
+    if (typeof L !== "undefined") {
+      farmMap = L.map("farmMap").setView([16.43,80.55],12);
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors"}).addTo(farmMap);
+      farmMap.on("click", e => { el("farmLabel").value = ""; setLocation(e.latlng.lat,e.latlng.lng,"Manually selected field. Enter its village or landmark above."); });
+    } else el("farmMap").textContent = "Map unavailable. GPS and manual coordinates remain available.";
+    el("savedFarm").addEventListener("change", e => {
+      const o = e.target.selectedOptions[0];
+      if (!o.value) return;
+      el("farmLabel").value = o.dataset.label;
+      setLocation(Number(o.dataset.lat),Number(o.dataset.lon),"Saved farm selected.");
+    });
+    for (const id of ["latitude","longitude"]) el(id).addEventListener("input", () => {locationVersion++; weatherRequest++; clearWeather(); el("weatherResult").textContent="Coordinates changed. Refresh weather.";});
+    el("locationForm").addEventListener("submit",getWeather);
     </script>
     </body>
     </html>
